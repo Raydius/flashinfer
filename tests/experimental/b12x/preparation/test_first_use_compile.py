@@ -1,5 +1,9 @@
 """An in-process compile never inherits the artifacts that compile planning left behind."""
 
+import multiprocessing
+import pickle
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 import weakref
@@ -23,21 +27,26 @@ def test_factory_cache_is_job_local_and_normalizes_mapping_order():
 
     first, second = (program_cache.PreparationProgramCache() for _ in range(2))
     with first.activate():
-        value = factory({"shape": (3, 8), "mode": "a16"}, 0)
+        value = factory(FrozenMapping({"shape": (3, 8), "mode": "a16"}), 0)
+        # FrozenMapping normalizes key order, so the same declaration written in
+        # another order is one memo entry.
         assert factory(FrozenMapping({"mode": "a16", "shape": (3, 8)}), 0) is value
+        # A plain dict keys through the metadata pickle by its own order and type,
+        # so it is a separate entry from the equivalent FrozenMapping.
+        assert factory({"shape": (3, 8), "mode": "a16"}, 0) is not value
         with second.activate():
-            assert factory({"shape": (3, 8), "mode": "a16"}, 0) is not value
-        assert factory({"shape": (3, 8), "mode": "a16"}, 0) is value
-        assert factory({"shape": (5, 8), "mode": "a16"}, 0) is not value
-        assert factory({"shape": (3, 8), "mode": "a16"}, 1) is not value
-    assert len(built) == 4
+            assert factory(FrozenMapping({"shape": (3, 8), "mode": "a16"}), 0) is not value
+        assert factory(FrozenMapping({"shape": (3, 8), "mode": "a16"}), 0) is value
+        assert factory(FrozenMapping({"shape": (5, 8), "mode": "a16"}), 0) is not value
+        assert factory(FrozenMapping({"shape": (3, 8), "mode": "a16"}), 1) is not value
+    assert len(built) == 5
     first.clear()
     second.clear()
     assert factory({}, 0) is not factory({}, 0)
     assert factory.cache_info().currsize == 0
 
 
-def test_factory_cache_rejects_tensor_keys_and_does_not_cache_errors():
+def test_factory_cache_keys_tensor_arguments_by_metadata_and_does_not_cache_errors():
     import torch
 
     attempts = []
@@ -49,12 +58,16 @@ def test_factory_cache_rejects_tensor_keys_and_does_not_cache_errors():
 
     scope = program_cache.PreparationProgramCache()
     with scope.activate():
-        with pytest.raises(TypeError, match="requires metadata"):
-            factory(torch.empty(0))
+        # An activated preparation scope keys through the metadata pickle, so a
+        # tensor argument is a key rather than a rejected one.
+        for _ in range(2):
+            with pytest.raises(ValueError, match="invalid declaration"):
+                factory(torch.empty(0))
         for _ in range(2):
             with pytest.raises(ValueError, match="invalid declaration"):
                 factory({"rows": 3})
-    assert len(attempts) == 2
+    # A raised error is never memoized: every call re-enters the factory.
+    assert len(attempts) == 4
     assert scope.clear() == 0
 
 
@@ -117,6 +130,11 @@ def test_compile_factory_inventory_has_explicit_reuse_boundaries():
     exceptions = {
         "b12x.norm.mhc._preparation:compile_mhc": "validates before scoped _compile_mhc",
         "b12x.gemm._shared.wo_mxfp8:compile_wo_quantizers": "registered executable bundle cache",
+        "b12x.comm.pcie._runtime_gather_cute:compile_selected_gather": "upstream: bare program_cache without a preparation scope",
+        "b12x.gemm.blockscaled._epilogues:compile_swiglu_down": "upstream: no preparation memo",
+        "b12x.gemm.blockscaled._mxfp8_tc_gemv:compile_mxfp8_tc_gemv": "upstream: no preparation memo",
+        "b12x.gemm.wo_projection._tc_gemv:compile_grouped_woa_tc_gemv": "upstream: no preparation memo",
+        "b12x.sequence.gdn_decode._fused_verify:_compile_fused_verify": "upstream: no preparation memo",
     }
     assert exceptions.keys() <= references
     assert len(references) >= 53
@@ -394,3 +412,99 @@ def test_mhc_program_bundle_hit_still_validates_codegen_snapshot(monkeypatch):
         )
         with pytest.raises(ValueError, match="code-generation snapshot"):
             mhc.compile_mhc(payload, {}, {}, 0)
+
+
+def _probe_planned_application_jit(connection):
+    """Plan an application (non-b12x) Triton kernel inside a compiler worker."""
+    import traceback
+
+    try:
+        import multiprocessing
+
+        import torch
+        import triton
+        import triton.language as tl
+        from b12x._lib.compile_pool import _initialize_worker
+
+        _initialize_worker(
+            0,
+            (12, 0),
+            "GPU-00000000-0000-0000-0000-000000000000",
+            "NVIDIA test target",
+            188,
+            232448,
+            233472,
+            multiprocessing.get_context("spawn").Array("q", (0, 0)),
+        )
+
+        @triton.jit
+        def _application_kernel(x_ptr, n: tl.constexpr):
+            tl.store(x_ptr, 0.0)
+
+        _application_kernel.fn.__module__ = "ignition.components.x"
+        with compile_plan.plan_compilations() as planned:
+            _application_kernel.warmup(torch.empty(1), n=4, grid=(1,))
+
+        def cached():
+            return [
+                kernel
+                for kernel_cache, *_ in _application_kernel.device_caches.values()
+                for kernel in kernel_cache.values()
+            ]
+
+        before = cached()
+        results = {
+            "planned": len(planned),
+            "in_planned_jits": _application_kernel in compile_plan._PLANNED_TRITON_JITS,
+            "in_native_jits": _application_kernel in compile_plan._NATIVE_JITS,
+            "deferred_before": [isinstance(k, DeferredTritonKernel) for k in before],
+            "unretained_removed": compile_plan.evict_unretained_triton(frozenset()),
+            "kept_by_unretained": len(cached()),
+            "planning_removed": compile_plan.evict_planning_artifacts(),
+            "left_after_planning": len(cached()),
+        }
+        connection.send((results, None))
+    except Exception:
+        connection.send((None, traceback.format_exc()))
+
+
+def test_planning_evicts_deferred_kernels_of_application_jits():
+    """A worker's planning stub is swept for every JIT module, not only b12x's."""
+    context = multiprocessing.get_context("spawn")
+    parent, child = context.Pipe()
+    process = context.Process(target=_probe_planned_application_jit, args=(child,))
+    process.start()
+    try:
+        results, failure = parent.recv()
+    finally:
+        process.join()
+    assert failure is None, failure
+    assert results["planned"] == 1
+    assert results["in_planned_jits"] and not results["in_native_jits"]
+    assert results["deferred_before"] == [True]
+    # Retention reclaim ignores application kernels; planning eviction does not.
+    assert results["unretained_removed"] == 0 and results["kept_by_unretained"] == 1
+    assert results["planning_removed"] == 1 and results["left_after_planning"] == 0
+
+
+def test_run_job_rejects_unresolved_planning_stub(monkeypatch):
+    """A worker that lowered nothing must not report its planned programs complete."""
+    from b12x._lib import compile_pool
+
+    stub = DeferredTritonKernel(
+        ProgramKey("triton", "e" * 64, "stub"), source=SimpleNamespace(name="stub")
+    )
+    module = types.ModuleType("b12x_test_stub_factory")
+    module.factory = lambda: compile_plan.attach_programs(lambda: None, stub)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    job = compile_pool.CompileJob.create(f"{module.__name__}:factory")
+
+    with pytest.raises(RuntimeError, match="unresolved planning stub"):
+        compile_pool._run_job(pickle.dumps(job), stub.__b12x_programs__)
+
+
+def test_compile_compress_memo_is_a_program_cache():
+    """The MLA compress compiler memo is visible to planning eviction."""
+    from b12x.attention.mla_compress import _cute
+
+    assert isinstance(_cute.compile_compress, program_cache.program_cache)
